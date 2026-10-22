@@ -113,12 +113,11 @@ def test_run_all_continues_after_device_error_and_logs_each():
     assert "boom" in (err.error_detail or "")
 
 
-def _flat_schedule():
-    from datetime import date
-    flat = {d: {"workHours": {"start": "08:00", "end": "17:00"}}
-            for d in ("monday", "tuesday", "wednesday", "thursday",
-                      "friday", "saturday", "sunday")}
-    return [(date(2026, 1, 1), None, "day", flat)]
+def _shift_ranges():
+    # Turno 08:00–17:00 local (UTC-4 en junio) del lunes 22, como lo entrega
+    # fetch_schedule_ranges (aware, ya unido).
+    return [(datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+             datetime(2026, 6, 22, 21, 0, tzinfo=timezone.utc))]
 
 
 def _df_three_times():
@@ -131,12 +130,19 @@ def _df_three_times():
     })
 
 
-def test_run_once_filters_off_schedule_when_enabled():
+def _schedule_repo(ranges, has_schedule):
     repo = MagicMock()
     repo.device_timezone.return_value = "America/Santiago"
     repo.fetch_window.return_value = _df_three_times()
-    repo.fetch_device_schedules.return_value = (_flat_schedule(), {})
-    repo.upsert_measurement_status.return_value = 1
+    repo.fetch_schedule_ranges.return_value = ranges
+    repo.fetch_no_work_days.return_value = set()
+    repo.has_schedule.return_value = has_schedule
+    repo.upsert_measurement_status.side_effect = lambda c, d, times, s, a: len(times)
+    return repo
+
+
+def test_run_once_filters_off_schedule_when_enabled():
+    repo = _schedule_repo(_shift_ranges(), has_schedule=True)
     res = runner.run_once(repo, MagicMock(), _threshold(), NOW, 0, "America/Santiago",
                           on_schedule_only=True)
     assert res.result == "ok"
@@ -146,12 +152,31 @@ def test_run_once_filters_off_schedule_when_enabled():
     assert statuses == ["LOAD"]
 
 
-def test_run_once_no_schedule_classifies_all_even_when_enabled():
-    repo = MagicMock()
-    repo.device_timezone.return_value = "America/Santiago"
-    repo.fetch_window.return_value = _df_three_times()
-    repo.fetch_device_schedules.return_value = ([], {})   # device has no schedule
-    repo.upsert_measurement_status.return_value = 3
+def test_run_once_reads_ranges_for_window_days_plus_margin():
+    # NOW = 2026-06-20 11:00 local; ventana de hoy → [19, 21] (un día de margen
+    # a cada lado: el turno noche de ayer y las piezas que tocan mañana).
+    from datetime import date
+    repo = _schedule_repo(_shift_ranges(), has_schedule=True)
+    runner.run_once(repo, MagicMock(), _threshold(), NOW, 0, "America/Santiago",
+                    on_schedule_only=True)
+    assert repo.fetch_schedule_ranges.call_args.args[1:] == (
+        52, date(2026, 6, 19), date(2026, 6, 21))
+    assert repo.has_schedule.call_args.args[1] == 52
+
+
+def test_run_once_schedule_without_hours_today_skips_classification():
+    # Máquina CON horario pero sin horas en la ventana (domingo, día sin
+    # trabajo): nada cae en turno → mismo "skipped" que un domingo de hoy.
+    repo = _schedule_repo([], has_schedule=True)
+    res = runner.run_once(repo, MagicMock(), _threshold(), NOW, 0, "America/Santiago",
+                          on_schedule_only=True)
+    assert res.result == "skipped"
+    assert res.error_detail == "no on-schedule measurements"
+    repo.upsert_measurement_status.assert_not_called()
+
+
+def test_run_once_no_schedule_classifies_all():
+    repo = _schedule_repo([], has_schedule=False)   # device has no schedule
     res = runner.run_once(repo, MagicMock(), _threshold(), NOW, 0, "America/Santiago",
                           on_schedule_only=True)
     assert res.result == "ok"
@@ -159,14 +184,13 @@ def test_run_once_no_schedule_classifies_all_even_when_enabled():
 
 
 def test_run_once_toggle_off_skips_schedule_fetch():
-    repo = MagicMock()
-    repo.device_timezone.return_value = "America/Santiago"
-    repo.fetch_window.return_value = _df_three_times()
-    repo.upsert_measurement_status.return_value = 3
+    repo = _schedule_repo(_shift_ranges(), has_schedule=True)
     res = runner.run_once(repo, MagicMock(), _threshold(), NOW, 0, "America/Santiago",
                           on_schedule_only=False)
     assert res.processed_count == 3
-    repo.fetch_device_schedules.assert_not_called()
+    repo.fetch_schedule_ranges.assert_not_called()
+    repo.has_schedule.assert_not_called()
+    repo.fetch_no_work_days.assert_not_called()
 
 
 def test_run_once_guard_forces_off_when_guard_below_min():
@@ -225,7 +249,9 @@ def test_run_once_emits_intervals_when_enabled():
     repo = MagicMock()
     repo.device_timezone.return_value = "UTC"
     repo.fetch_window.return_value = df
-    repo.fetch_device_schedules.return_value = ([], {})   # no schedule
+    repo.fetch_schedule_ranges.return_value = []   # no schedule
+    repo.fetch_no_work_days.return_value = set()
+    repo.has_schedule.return_value = False
     repo.fetch_threshold_minutes.return_value = 15.0
     repo.device_company_id.return_value = 3
     repo.get_or_create_unassigned_classification.return_value = 7
@@ -251,6 +277,40 @@ def test_run_once_emits_intervals_when_enabled():
     assert m_class.called
     # repo must NOT carry the reporting functions (guards against re-misrouting)
     assert not isinstance(getattr(type(repo), "refresh_daily_facts", None), property)
+
+
+def test_run_once_emit_passes_no_work_flag_per_day():
+    # Dos días en la ventana; sólo el 21 es "sin trabajo" → los facts de ese
+    # día se blanquean (no_work=True) y los del 22 se calculan.
+    from datetime import date
+    df = pd.DataFrame({
+        "time": [datetime(2026, 6, 21, 12, tzinfo=timezone.utc),
+                 datetime(2026, 6, 22, 12, tzinfo=timezone.utc)],
+        "phase_a_active_power": [0.0, 5000.0]})
+    repo = MagicMock()
+    repo.device_timezone.return_value = "UTC"
+    repo.fetch_window.return_value = df
+    repo.fetch_schedule_ranges.return_value = []
+    repo.fetch_no_work_days.return_value = {date(2026, 6, 21)}
+    repo.has_schedule.return_value = True
+    repo.fetch_threshold_minutes.return_value = None
+    repo.device_company_id.return_value = 3
+    repo.get_or_create_unassigned_classification.return_value = 7
+    repo.fetch_algo_classifications_for_day.return_value = {}
+    repo.upsert_measurement_status.return_value = 2
+    disc = DiscoveredAlgorithm(algorithm=_algo(), device_id=42)
+    now = datetime(2026, 6, 22, 13, tzinfo=timezone.utc)
+    with patch.object(runner.reporting_mod, "refresh_daily_facts") as m_facts, \
+         patch.object(runner.reporting_mod, "refresh_classification_facts") as m_class:
+        res = runner.run_once(repo, MagicMock(), disc, now, 1, "UTC",
+                              emit_intervals=True, gap_seconds=7200)
+    assert res.result == "ok"
+    assert repo.fetch_no_work_days.call_args.args[1:] == (
+        42, date(2026, 6, 20), date(2026, 6, 23))
+    facts = {c.args[2]: c.kwargs["no_work"] for c in m_facts.call_args_list}
+    assert facts == {date(2026, 6, 21): True, date(2026, 6, 22): False}
+    klass = {c.args[2]: c.kwargs["no_work"] for c in m_class.call_args_list}
+    assert klass == {date(2026, 6, 21): True, date(2026, 6, 22): False}
 
 
 def test_run_once_no_intervals_when_disabled():
@@ -279,7 +339,9 @@ def test_run_once_degenerate_window_in_interval_mode_is_skipped():
     repo = MagicMock()
     repo.device_timezone.return_value = "UTC"
     repo.fetch_window.return_value = df
-    repo.fetch_device_schedules.return_value = ([], {})
+    repo.fetch_schedule_ranges.return_value = []
+    repo.fetch_no_work_days.return_value = set()
+    repo.has_schedule.return_value = False
     disc = DiscoveredAlgorithm(
         algorithm=KMeansAlgorithm(company="C", device_key="D",
             power_column="total_active_power", n_clusters=3),

@@ -77,11 +77,11 @@ def carry_classifications(conn, device_ids, repo=default_repo) -> int:
         cur.execute(_CARRY_SQL, {"ids": list(device_ids)})
         touched = cur.fetchall()
     for device_id, day, tz in sorted(set(touched)):
-        _, special = repo.fetch_device_schedules(conn, device_id)
+        no_work = day in repo.fetch_no_work_days(conn, device_id, day, day)
         company_id = repo.device_company_id(conn, device_id)
         unassigned_id = repo.get_or_create_unassigned_classification(conn, company_id)
         reporting_mod.refresh_classification_facts(
-            conn, device_id, day, tz, unassigned_id, "algo", special)
+            conn, device_id, day, tz, unassigned_id, "algo", no_work=no_work)
     return len(touched)
 
 

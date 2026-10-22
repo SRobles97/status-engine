@@ -26,7 +26,9 @@ def test_run_iteration_acquires_lock_and_runs(tmp_path):
     repo.fetch_window.return_value = pd.DataFrame({
         "time": pd.date_range("2026-06-20", periods=1, freq="min", tz="UTC"),
         "total_active_power": [50.0]})
-    repo.fetch_device_schedules.return_value = ([], {})  # no schedule → classify all
+    repo.fetch_schedule_ranges.return_value = []  # no schedule → classify all
+    repo.fetch_no_work_days.return_value = set()
+    repo.has_schedule.return_value = False
     repo.upsert_measurement_status.return_value = 1
 
     results = main_mod.run_iteration(
@@ -70,7 +72,9 @@ def _run_with_idle_algorithm(tmp_path, *, algo_gap_seconds, global_gap_seconds):
     repo.fetch_window.return_value = pd.DataFrame({
         "time": pd.date_range("2026-06-20", periods=1, freq="min", tz="UTC"),
         "total_active_power": [50.0]})
-    repo.fetch_device_schedules.return_value = ([], {})
+    repo.fetch_schedule_ranges.return_value = []
+    repo.fetch_no_work_days.return_value = set()
+    repo.has_schedule.return_value = False
     repo.upsert_measurement_status.return_value = 1
     main_mod.run_iteration(
         settings, repo=repo, now=datetime(2026, 6, 20, 12, tzinfo=timezone.utc))

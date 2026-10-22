@@ -31,14 +31,23 @@ def test_refresh_classification_facts_deletes_and_writes_algo_source():
     assert "i.source = %(source)s" in insert_sql and "'OFF'" in insert_sql
 
 
-def test_no_work_special_day_blank_facts():
+def test_no_work_day_blank_facts():
     conn, cur = _conn_with_cursor()
-    special = {"2026-06-22": {"workHours": None}}
     reporting.refresh_daily_facts(conn, 52, date(2026, 6, 22), "America/Santiago",
-                                  "algo", special_days=special)
+                                  "algo", no_work=True)
     sql, params = cur.execute.call_args.args
     assert "VALUES" in sql and "%(source)s" in sql  # blank row parameterized by source
     assert params["source"] == "algo"               # tagged algo
+
+
+def test_no_work_classification_facts_only_delete():
+    # Día sin trabajo: se borra el desglose y no se vuelve a escribir.
+    conn, cur = _conn_with_cursor()
+    reporting.refresh_classification_facts(
+        conn, 52, date(2026, 6, 22), "America/Santiago", unassigned_id=7,
+        source="algo", no_work=True)
+    assert cur.execute.call_count == 1
+    assert "DELETE FROM device_daily_classification_facts" in cur.execute.call_args.args[0]
 
 
 def test_refresh_daily_facts_writes_idle_columns():
@@ -53,12 +62,11 @@ def test_refresh_daily_facts_writes_idle_columns():
 
 
 def test_blank_facts_zero_the_idle_columns():
-    # Un día especial sin trabajo llega a _upsert_blank_facts a través de la
-    # función pública, igual que test_no_work_special_day_blank_facts.
+    # Un día sin trabajo llega a _upsert_blank_facts a través de la
+    # función pública, igual que test_no_work_day_blank_facts.
     conn, cur = _conn_with_cursor()
-    special = {"2026-06-22": {"workHours": None}}
     reporting.refresh_daily_facts(conn, 52, date(2026, 6, 22), "America/Santiago",
-                                  "algo", special_days=special)
+                                  "algo", no_work=True)
     sql, _ = cur.execute.call_args.args
     assert "idle_minutes=0" in sql.replace(" ", "")
     assert "idle_interval_count=0" in sql.replace(" ", "")
@@ -135,11 +143,10 @@ def test_insert_columns_and_select_list_stay_aligned():
 
 def test_blank_facts_insert_columns_and_values_stay_aligned():
     # Mismo riesgo estructural pero para _upsert_blank_facts, el camino de día
-    # especial: nadie lo ejerce contra una base de datos real, solo por lectura.
+    # sin trabajo: nadie lo ejerce contra una base de datos real, solo por lectura.
     conn, cur = _conn_with_cursor()
-    special = {"2026-06-22": {"workHours": None}}
     reporting.refresh_daily_facts(conn, 52, date(2026, 6, 22), "America/Santiago",
-                                  "algo", special_days=special)
+                                  "algo", no_work=True)
     sql, _ = cur.execute.call_args.args
     cols = _insert_column_list(sql)
     values = _values_tuple_list(sql)

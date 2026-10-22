@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from typing import Optional
+from datetime import date, datetime
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import pandas as pd
 import psycopg2
 from psycopg2.extras import execute_values
 
 from engine.algorithms import ALLOWED_POWER_COLUMNS
+from engine.schedule import union_ranges
 
 
 def connect(dsn: str):
@@ -26,28 +28,99 @@ def resolve_device_id(conn, device_key: str) -> Optional[int]:
     return int(row[0]) if row else None
 
 
-def fetch_device_schedules(conn, device_id: int):
-    """Return (schedule_versions, merged_special_days) for a device.
+def fetch_schedule_ranges(conn, device_id: int, d_from: date, d_to: date) -> List[Tuple[datetime, datetime]]:
+    """Horario del dispositivo para shift_date en [d_from, d_to], como rangos UTC.
 
-    schedule_versions: list of (valid_from, valid_to, shift_type, day_schedules).
-    merged_special_days: special_days from all versions merged into one dict.
+    La BD resuelve horario regular, excepciones y horas extras
+    (device_schedule_blocks); un turno que toca la ventana trae todas sus
+    piezas. Bloques de distinto shift_type pueden superponerse, así que se
+    devuelven unidos y ordenados.
     """
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT valid_from, valid_to, COALESCE(shift_type, 'day'), day_schedules "
-            "FROM device_schedules WHERE device_id = %s ORDER BY valid_from, shift_type",
-            (device_id,),
+            "SELECT block_start, block_end "
+            "FROM device_schedule_blocks(%s::bigint[], %s, %s)",
+            ([device_id], d_from, d_to),
         )
-        schedules = [(r[0], r[1], r[2], r[3]) for r in cur.fetchall()]
+        rows = cur.fetchall()
+    return union_ranges((r[0], r[1]) for r in rows)
+
+
+# Fuentes de un (device, shift_type, día) que declaran explícitamente "no se
+# trabaja". Misma regla que workers/jobs/schedule_blocks.py (copia por repo).
+_NO_WORK_SOURCES = frozenset({"exc_no_work", "jsonb_exact", "jsonb_recurring"})
+
+
+def fetch_no_work_days(conn, device_id: int, d_from: date, d_to: date) -> Set[date]:
+    """Días "sin trabajo" en [d_from, d_to]: los facts de esos días se blanquean.
+
+    Un día lo es si ningún bloque tiene ese shift_date y algún shift_type de
+    ese día tiene una fuente explícita de no-trabajo. Un domingo común
+    (weekday/none sin bloques) NO lo es.
+    """
+    with conn.cursor() as cur:
         cur.execute(
-            "SELECT special_days FROM device_schedules WHERE device_id = %s",
-            (device_id,),
+            "SELECT DISTINCT shift_date "
+            "FROM device_schedule_blocks(%s::bigint[], %s, %s)",
+            ([device_id], d_from, d_to),
         )
-        special: dict = {}
-        for (sd,) in cur.fetchall():
-            if isinstance(sd, dict):
-                special.update(sd)
-    return schedules, special
+        with_blocks = {r[0] for r in cur.fetchall()}
+        cur.execute(
+            "SELECT shift_date, source "
+            "FROM device_schedule_days(%s::bigint[], %s, %s)",
+            ([device_id], d_from, d_to),
+        )
+        day_sources = cur.fetchall()
+    return {d for d, source in day_sources
+            if source in _NO_WORK_SOURCES and d not in with_blocks
+            and d_from <= d <= d_to}
+
+
+def has_schedule(conn, device_id: int) -> bool:
+    """True si el dispositivo tiene alguna fila en device_schedules o device_schedule_exceptions.
+
+    Cero bloques en un día NO significa "sin horario" (p. ej. un domingo).
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT EXISTS (SELECT 1 FROM device_schedules WHERE device_id = %s) "
+            "OR EXISTS (SELECT 1 FROM device_schedule_exceptions WHERE device_id = %s)",
+            (device_id, device_id),
+        )
+        return bool(cur.fetchone()[0])
+
+
+def max_schedule_change_id(conn) -> int:
+    """Último id de schedule_change_log (0 si está vacío): punto de partida al arrancar."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT COALESCE(MAX(id), 0) FROM schedule_change_log")
+        return int(cur.fetchone()[0])
+
+
+def fetch_schedule_changes(conn, after_id: int,
+                           device_ids: Sequence[int]) -> Tuple[int, Dict[int, date]]:
+    """Cambios de horario/excepciones con id > after_id.
+
+    Devuelve (nuevo id máximo, device_id → from_date mínimo) solo para
+    `device_ids`. El máximo cubre TODAS las filas nuevas — también las de
+    máquinas que este motor no procesa — para no releerlas en cada iteración.
+    Los triggers ya restaron el día de la cola nocturna en from_date.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT COALESCE(MAX(id), %s) FROM schedule_change_log WHERE id > %s",
+                    (after_id, after_id))
+        new_max = int(cur.fetchone()[0])
+        if new_max == after_id or not device_ids:
+            return new_max, {}
+        # Acotado por new_max: una fila insertada entre las dos consultas
+        # queda para la próxima iteración en vez de perderse.
+        cur.execute(
+            "SELECT device_id, MIN(from_date) FROM schedule_change_log "
+            "WHERE id > %s AND id <= %s AND device_id = ANY(%s) "
+            "GROUP BY device_id",
+            (after_id, new_max, list(device_ids)),
+        )
+        return new_max, {int(r[0]): r[1] for r in cur.fetchall()}
 
 
 def device_timezone(conn, device_id: int) -> Optional[str]:
@@ -295,6 +368,22 @@ def _schedule_rows(conn, device_id: int) -> list:
         return [tuple(r) for r in cur.fetchall()]
 
 
+_EXCEPTION_COLUMNS = ("shift_type", "date", "kind", "work_hours", "breaks",
+                      "extra_minutes", "extra_position", "reason")
+
+
+def _exception_rows(conn, device_id: int) -> list:
+    """Excepciones por fecha comparables por contenido (sin id, timestamps,
+    operation_id, source ni created_by)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT {', '.join(_EXCEPTION_COLUMNS)} FROM device_schedule_exceptions "
+            "WHERE device_id = %s ORDER BY shift_type, date",
+            (device_id,),
+        )
+        return [tuple(r) for r in cur.fetchall()]
+
+
 def mirror_schedules(conn, source_device_id: int, pilot_device_id: int) -> bool:
     """Deja el horario del piloto idéntico al del origen. True si reescribió.
 
@@ -306,8 +395,20 @@ def mirror_schedules(conn, source_device_id: int, pilot_device_id: int) -> bool:
     la misma transacción es la única forma segura de converger.
     """
     src = _schedule_rows(conn, source_device_id)
-    if src == _schedule_rows(conn, pilot_device_id):
+    schedules_differ = src != _schedule_rows(conn, pilot_device_id)
+    src_exc = _exception_rows(conn, source_device_id)
+    exceptions_differ = src_exc != _exception_rows(conn, pilot_device_id)
+    if not (schedules_differ or exceptions_differ):
         return False
+    if schedules_differ:
+        _mirror_schedule_rows(conn, source_device_id, pilot_device_id, src)
+    if exceptions_differ:
+        _mirror_exceptions(conn, source_device_id, pilot_device_id, src_exc)
+    return True
+
+
+def _mirror_schedule_rows(conn, source_device_id: int, pilot_device_id: int,
+                          src: list) -> None:
     cols = ", ".join(_SCHEDULE_COLUMNS)
     with conn.cursor() as cur:
         cur.execute("DELETE FROM device_schedules WHERE device_id = %s",
@@ -322,7 +423,28 @@ def mirror_schedules(conn, source_device_id: int, pilot_device_id: int) -> bool:
                 f"SELECT %s, {cols}, %s FROM device_schedules WHERE device_id = %s",
                 (pilot_device_id, _MIRROR_SOURCE, source_device_id),
             )
-    return True
+
+
+def _mirror_exceptions(conn, source_device_id: int, pilot_device_id: int,
+                       src_rows: list) -> None:
+    """Reemplaza las excepciones del piloto por las del origen (mismo criterio
+    que el horario: UNIQUE(device_id, shift_type, date) y un diff fila a fila no
+    aporta nada). Conserva `operation_id`; `created_by` queda NULL porque el
+    cambio es automático. Los triggers escriben el schedule_change_log."""
+    cols = ", ".join(_EXCEPTION_COLUMNS)
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM device_schedule_exceptions WHERE device_id = %s",
+                    (pilot_device_id,))
+        if src_rows:
+            # Dentro de la BD por la misma razón que el horario: work_hours y
+            # breaks son jsonb y psycopg2 no readapta el dict.
+            cur.execute(
+                f"INSERT INTO device_schedule_exceptions "
+                f"(device_id, {cols}, operation_id, source) "
+                f"SELECT %s, {cols}, operation_id, %s "
+                f"FROM device_schedule_exceptions WHERE device_id = %s",
+                (pilot_device_id, _MIRROR_SOURCE, source_device_id),
+            )
 
 
 def mirror_threshold(conn, source_device_id: int, pilot_device_id: int) -> bool:

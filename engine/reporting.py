@@ -1,20 +1,5 @@
 from __future__ import annotations
 
-from datetime import date
-from typing import Any, Dict, Optional
-
-
-def is_no_work_special_day(special_days: Optional[Dict[str, Any]], d: date) -> bool:
-    if not special_days:
-        return False
-    entry = special_days.get(d.isoformat())
-    if not isinstance(entry, dict):
-        return entry is not None
-    wh = entry.get("workHours")
-    if not wh or not isinstance(wh, dict):
-        return True
-    return "start" not in wh or "end" not in wh
-
 
 _BLANK_FACTS_SQL = """
     INSERT INTO device_daily_facts (
@@ -116,8 +101,9 @@ _FACTS_SQL = """
     """
 
 
-def refresh_daily_facts(conn, device_id, day, tz, source, special_days=None) -> None:
-    if is_no_work_special_day(special_days, day):
+def refresh_daily_facts(conn, device_id, day, tz, source, no_work: bool = False) -> None:
+    # no_work = día "sin trabajo" (repository.fetch_no_work_days): fila en cero.
+    if no_work:
         _upsert_blank_facts(conn, device_id, day, source)
         return
     with conn.cursor() as cur:
@@ -125,14 +111,14 @@ def refresh_daily_facts(conn, device_id, day, tz, source, special_days=None) -> 
 
 
 def refresh_classification_facts(conn, device_id, day, tz, unassigned_id, source,
-                                 special_days=None) -> None:
+                                 no_work: bool = False) -> None:
     with conn.cursor() as cur:
         cur.execute(
             "DELETE FROM device_daily_classification_facts "
             "WHERE device_id = %s AND day = %s AND source = %s;",
             (device_id, day, source),
         )
-    if is_no_work_special_day(special_days, day):
+    if no_work:
         return
     sql = """
     INSERT INTO device_daily_classification_facts (

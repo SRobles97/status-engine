@@ -43,7 +43,7 @@ def test_emit_algo_intervals_collapses_idle_to_load_when_flag_false():
         mock_build.return_value = []
         runner._emit_algo_intervals(
             repo, conn, write_id=42, df=df, statuses_full=statuses,
-            tz_name="UTC", schedules=[], special={}, gap_seconds=300.0,
+            tz_name="UTC", ranges=[], no_work_days=set(), gap_seconds=300.0,
             source="algo", rule="majority", emits_idle=False
         )
 
@@ -77,7 +77,7 @@ def test_emit_algo_intervals_preserves_idle_when_flag_true():
         mock_build.return_value = []
         runner._emit_algo_intervals(
             repo, conn, write_id=42, df=df, statuses_full=statuses,
-            tz_name="UTC", schedules=[], special={}, gap_seconds=300.0,
+            tz_name="UTC", ranges=[], no_work_days=set(), gap_seconds=300.0,
             source="algo", rule="majority", emits_idle=True
         )
 

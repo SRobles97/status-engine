@@ -1,4 +1,4 @@
-from datetime import datetime, timezone, date
+from datetime import datetime, timezone
 import pandas as pd
 from engine import intervals
 
@@ -69,45 +69,60 @@ def test_split_open_run_keeps_final_segment_open():
     assert out == [intervals.Run("LOAD", start, None)]
 
 
-# One schedule version: Mon-Sun 08:00-16:00, no breaks.
-_SCHED = [(date(2026, 1, 1), None, "day",
-           {k: {"workHours": {"start": "08:00", "end": "16:00"}}
-            for k in ["monday", "tuesday", "wednesday", "thursday",
-                      "friday", "saturday", "sunday"]})]
+def _utc(h, m=0, day=22):
+    return datetime(2026, 6, day, h, m, tzinfo=timezone.utc)  # 2026-06-22 is a Monday
 
 
-def _utc(h, m=0):
-    return datetime(2026, 6, 22, h, m, tzinfo=timezone.utc)  # 2026-06-22 is a Monday
+# Turno del lunes 08:00-16:00 (UTC), como lo entrega fetch_schedule_ranges.
+_SCHED = [(_utc(8), _utc(16))]
 
 
 def test_compute_on_schedule_fully_inside():
     on, ratio, ok = intervals.compute_on_schedule(
-        _utc(9), _utc(10), "UTC", _SCHED, {}, "majority")
+        _utc(9), _utc(10), _SCHED, "majority")
     assert on == 3600 and ratio == 1.0 and ok is True
 
 
 def test_compute_on_schedule_partial_majority():
     # 07:30-08:30 -> 30 min inside (08:00-08:30)
     on, ratio, ok = intervals.compute_on_schedule(
-        _utc(7, 30), _utc(8, 30), "UTC", _SCHED, {}, "majority")
+        _utc(7, 30), _utc(8, 30), _SCHED, "majority")
     assert on == 1800 and ok is True  # exactly half -> majority true (2*1800 >= 3600)
 
 
 def test_compute_on_schedule_outside():
     on, ratio, ok = intervals.compute_on_schedule(
-        _utc(18), _utc(19), "UTC", _SCHED, {}, "majority")
+        _utc(18), _utc(19), _SCHED, "majority")
     assert on == 0 and ratio == 0.0 and ok is False
+
+
+def test_compute_on_schedule_with_extra_range():
+    # Horas extra 16:00-18:00 (bloque 'extra' de device_schedule_blocks) pegadas
+    # al turno regular: un LOAD 15:00-17:00 queda entero en turno.
+    ranges = _SCHED + [(_utc(16), _utc(18))]
+    on, ratio, ok = intervals.compute_on_schedule(
+        _utc(15), _utc(17), ranges, "strict")
+    assert on == 7200 and ratio == 1.0 and ok is True
 
 
 def test_slice_off_to_schedule_clips_to_blocks():
     # OFF 07:00-12:00 -> clipped to 08:00-12:00
-    pieces = intervals.slice_off_to_schedule(
-        _utc(7), _utc(12), "UTC", _SCHED, {})
+    pieces = intervals.slice_off_to_schedule(_utc(7), _utc(12), _SCHED)
     assert pieces == [(_utc(8), _utc(12))]
 
 
+def test_slice_off_to_overnight_range():
+    # Turno noche 22:00 lunes -> 06:00 martes, un solo rango sin cortar a medianoche.
+    night = [(_utc(22), _utc(6, day=23))]
+    pieces = intervals.slice_off_to_schedule(_utc(20), _utc(8, day=23), night)
+    assert pieces == [(_utc(22), _utc(6, day=23))]
+    # Un OFF que empieza pasada la medianoche también cae dentro del turno.
+    pieces = intervals.slice_off_to_schedule(_utc(1, day=23), _utc(7, day=23), night)
+    assert pieces == [(_utc(1, day=23), _utc(6, day=23))]
+
+
 def test_slice_off_no_schedule_returns_empty():
-    pieces = intervals.slice_off_to_schedule(_utc(9), _utc(10), "UTC", [], {})
+    pieces = intervals.slice_off_to_schedule(_utc(9), _utc(10), [])
     assert pieces == []
 
 
@@ -120,9 +135,9 @@ def test_build_intervals_load_and_off_with_schedule():
         labels.append("LOAD" if h < 9 else "OFF")
         h += 1  # hourly samples
     rows = intervals.build_intervals(
-        device_id=99, times=times, statuses=labels, tz_name="UTC",
-        schedules=_SCHED, special={}, allowed_minutes=15, gap_seconds=7200,
-        source="algo", rule="majority")
+        device_id=99, times=times, statuses=labels, ranges=_SCHED,
+        allowed_minutes=15, gap_seconds=7200, source="algo", rule="majority",
+        tz_name="UTC")
     loads = [r for r in rows if r.state == "LOAD"]
     offs = [r for r in rows if r.state == "OFF"]
     assert loads and offs
@@ -138,9 +153,9 @@ def test_build_intervals_no_schedule_no_off():
     times = [_utc(9), _utc(10), _utc(11)]
     labels = ["OFF", "OFF", "OFF"]
     rows = intervals.build_intervals(
-        device_id=1, times=times, statuses=labels, tz_name="UTC",
-        schedules=[], special={}, allowed_minutes=15, gap_seconds=7200,
-        source="algo", rule="majority")
+        device_id=1, times=times, statuses=labels, ranges=[],
+        allowed_minutes=15, gap_seconds=7200, source="algo", rule="majority",
+        tz_name="UTC")
     assert rows == []  # no schedule -> no OFF intervals, and no LOAD present
 
 
@@ -149,40 +164,39 @@ def test_build_intervals_short_off_is_allowed():
     times = [_utc(9, 0), _utc(9, 10), _utc(9, 15)]
     labels = ["OFF", "OFF", "LOAD"]
     rows = intervals.build_intervals(
-        device_id=1, times=times, statuses=labels, tz_name="UTC",
-        schedules=_SCHED, special={}, allowed_minutes=15, gap_seconds=7200,
-        source="algo", rule="majority")
+        device_id=1, times=times, statuses=labels, ranges=_SCHED,
+        allowed_minutes=15, gap_seconds=7200, source="algo", rule="majority",
+        tz_name="UTC")
     offs = [r for r in rows if r.state == "OFF"]
     assert offs and offs[0].is_allowed is True
 
 
+def test_build_intervals_off_across_midnight_in_overnight_shift():
+    # La zona sólo corta a medianoche; el horario viene en el rango, entero.
+    night = [(_utc(22), _utc(6, day=23))]
+    times = [_utc(23), _utc(0, day=23), _utc(1, day=23)]
+    rows = intervals.build_intervals(
+        device_id=1, times=times, statuses=["OFF"] * 3, ranges=night,
+        allowed_minutes=None, gap_seconds=7200, source="algo", rule="majority",
+        tz_name="UTC")
+    assert [(r.start_time, r.end_time) for r in rows] == [
+        (_utc(23), _utc(0, day=23)), (_utc(0, day=23), _utc(1, day=23))]
+    assert all(r.on_schedule for r in rows)
+
+
 # ---------------------------------------------------------------------------
-# Merge-blocks tests: two shift-types with overlapping workHours (08:00-16:00
-# and 10:00-18:00) on the same Monday → raw blocks overlap 10:00-16:00.
-# schedule_blocks_utc must return the merged non-overlapping union [08:00,18:00).
+# Regular blocks of two shift-types with overlapping hours (08:00-16:00 and
+# 10:00-18:00) on the same Monday: device_schedule_blocks may return both, so
+# schedule_blocks_utc must hand back the merged non-overlapping union.
 # ---------------------------------------------------------------------------
 
-_SCHED_OVERLAP = [
-    (date(2026, 1, 1), None, "day",
-     {k: {"workHours": {"start": "08:00", "end": "16:00"}}
-      for k in ["monday", "tuesday", "wednesday", "thursday",
-                "friday", "saturday", "sunday"]}),
-    (date(2026, 1, 1), None, "night",
-     {k: {"workHours": {"start": "10:00", "end": "18:00"}}
-      for k in ["monday", "tuesday", "wednesday", "thursday",
-                "friday", "saturday", "sunday"]}),
-]
+_SCHED_OVERLAP = [(_utc(8), _utc(16)), (_utc(10), _utc(18))]
 
 
 def test_schedule_blocks_utc_merged():
     """Test C: returned blocks are sorted and non-overlapping."""
-    blocks = intervals.schedule_blocks_utc(
-        _utc(7), _utc(19), "UTC", _SCHED_OVERLAP, {})
-    # At minimum one block (merged union); each consecutive pair must not overlap
-    assert len(blocks) >= 1
-    for i in range(len(blocks) - 1):
-        assert blocks[i][1] <= blocks[i + 1][0], (
-            f"blocks overlap: {blocks[i]} and {blocks[i+1]}")
+    blocks = intervals.schedule_blocks_utc(_utc(7), _utc(19), _SCHED_OVERLAP)
+    assert blocks == [(_utc(8), _utc(18))]
 
 
 def test_compute_on_schedule_no_double_count():
@@ -190,7 +204,7 @@ def test_compute_on_schedule_no_double_count():
     # interval 11:00-12:00 is inside both raw blocks (10:00-16:00 and 08:00-16:00)
     # without merging, on_seconds would be 7200 for a 3600s interval → ratio 2.0
     on, ratio, ok = intervals.compute_on_schedule(
-        _utc(11), _utc(12), "UTC", _SCHED_OVERLAP, {}, "majority")
+        _utc(11), _utc(12), _SCHED_OVERLAP, "majority")
     duration = (_utc(12) - _utc(11)).total_seconds()
     assert on <= duration, f"on_schedule_seconds {on} exceeds duration {duration}"
     assert ratio <= 1.0, f"ratio {ratio} > 1.0 (double-counting)"
@@ -201,12 +215,8 @@ def test_slice_off_to_schedule_non_overlapping_pieces():
     """Test B: OFF pieces from overlapping raw blocks must not overlap each other."""
     # OFF spanning the whole merged window [08:00, 18:00); without merge, two
     # overlapping pieces would be returned for the 10:00-16:00 intersection.
-    pieces = intervals.slice_off_to_schedule(
-        _utc(7), _utc(19), "UTC", _SCHED_OVERLAP, {})
-    assert pieces, "expected at least one piece"
-    for i in range(len(pieces) - 1):
-        assert pieces[i][1] <= pieces[i + 1][0], (
-            f"pieces overlap: {pieces[i]} and {pieces[i+1]}")
+    pieces = intervals.slice_off_to_schedule(_utc(7), _utc(19), _SCHED_OVERLAP)
+    assert pieces == [(_utc(8), _utc(18))]
 
 
 # ---------------------------------------------------------------------------
@@ -226,9 +236,9 @@ def test_slice_off_to_schedule_non_overlapping_pieces():
 
 def _open_load_row(times):
     rows = intervals.build_intervals(
-        device_id=7, times=times, statuses=["LOAD"] * len(times), tz_name="UTC",
-        schedules=_SCHED, special={}, allowed_minutes=15, gap_seconds=7200,
-        source="algo", rule="majority")
+        device_id=7, times=times, statuses=["LOAD"] * len(times), ranges=_SCHED,
+        allowed_minutes=15, gap_seconds=7200, source="algo", rule="majority",
+        tz_name="UTC")
     loads = [r for r in rows if r.state == "LOAD"]
     assert len(loads) == 1
     return loads[0]
