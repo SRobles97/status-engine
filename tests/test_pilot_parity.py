@@ -107,7 +107,7 @@ _SCHED = [({"monday": {}}, None, {"2026-06-29": {}}, date(2026, 5, 1), None, "2.
 
 def test_mirror_schedules_rewrites_when_source_differs():
     conn, cur = _conn_with_cursor()
-    cur.fetchall.side_effect = [_SCHED, []]  # origen tiene fila, piloto no
+    cur.fetchall.side_effect = [_SCHED, [], [], []]  # origen tiene fila, piloto no; sin excepciones
     assert repository.mirror_schedules(conn, 42, 99) is True
     delete_sql, delete_params = cur.execute.call_args_list[-2].args
     assert "DELETE FROM device_schedules" in delete_sql and delete_params == (99,)
@@ -119,9 +119,46 @@ def test_mirror_schedules_rewrites_when_source_differs():
 
 def test_mirror_schedules_noop_when_identical():
     conn, cur = _conn_with_cursor()
-    cur.fetchall.side_effect = [_SCHED, list(_SCHED)]
+    cur.fetchall.side_effect = [_SCHED, list(_SCHED), [], []]
     assert repository.mirror_schedules(conn, 42, 99) is False
     assert not any("DELETE" in c.args[0] for c in cur.execute.call_args_list)
+
+
+_EXC = [("day", date(2026, 10, 5), "no_work", None, None, None, None, "feriado")]
+
+
+def test_mirror_schedules_copies_exceptions_when_they_differ():
+    conn, cur = _conn_with_cursor()
+    # horario idéntico; el origen tiene una excepción y el piloto ninguna
+    cur.fetchall.side_effect = [_SCHED, list(_SCHED), _EXC, []]
+    assert repository.mirror_schedules(conn, 42, 99) is True
+    sqls = [c.args[0] for c in cur.execute.call_args_list]
+    assert not any("device_schedules" in q and q.startswith(("DELETE", "INSERT"))
+                   for q in sqls)  # el horario no se toca
+    delete_sql, delete_params = cur.execute.call_args_list[-2].args
+    assert "DELETE FROM device_schedule_exceptions" in delete_sql
+    assert delete_params == (99,)
+    insert_sql, insert_params = cur.execute.call_args_list[-1].args
+    assert "INSERT INTO device_schedule_exceptions" in insert_sql
+    assert "operation_id" in insert_sql and "SELECT" in insert_sql
+    assert insert_params == (99, "pilot_mirror", 42)
+
+
+def test_mirror_schedules_clears_pilot_exceptions_when_source_has_none():
+    conn, cur = _conn_with_cursor()
+    cur.fetchall.side_effect = [_SCHED, list(_SCHED), [], _EXC]
+    assert repository.mirror_schedules(conn, 42, 99) is True
+    sqls = [c.args[0] for c in cur.execute.call_args_list]
+    assert any("DELETE FROM device_schedule_exceptions" in q for q in sqls)
+    assert not any("INSERT INTO device_schedule_exceptions" in q for q in sqls)
+
+
+def test_mirror_schedules_noop_when_exceptions_identical():
+    conn, cur = _conn_with_cursor()
+    cur.fetchall.side_effect = [_SCHED, list(_SCHED), _EXC, list(_EXC)]
+    assert repository.mirror_schedules(conn, 42, 99) is False
+    assert not any(c.args[0].lstrip().startswith(("DELETE", "INSERT"))
+                   for c in cur.execute.call_args_list)
 
 
 def test_mirror_threshold_copies_source_value():
@@ -166,6 +203,19 @@ def test_run_once_mirrors_pilot_config_from_source():
                     0, "UTC", on_schedule_only=False)
     assert repo.mirror_schedules.call_args.args[1:] == (42, 99)
     assert repo.mirror_threshold.call_args.args[1:] == (42, 99)
+
+
+def test_run_once_pilot_reads_schedule_from_the_source_device():
+    """Con on_schedule_only el recorte usa el horario/excepciones del ORIGEN
+    (read_id), no las del piloto."""
+    repo = _repo_mock()
+    repo.has_schedule.return_value = True
+    disc = DiscoveredAlgorithm(algorithm=_pilot_algo(), device_id=99, source_device_id=42)
+    runner.run_once(repo, MagicMock(), disc, datetime(2026, 8, 26, 15, tzinfo=timezone.utc),
+                    0, "UTC", on_schedule_only=True, emit_intervals=True)
+    assert repo.fetch_schedule_ranges.call_args.args[1] == 42
+    assert repo.has_schedule.call_args.args[1] == 42
+    assert repo.fetch_no_work_days.call_args.args[1] == 42
 
 
 def test_run_once_does_not_mirror_a_non_pilot():

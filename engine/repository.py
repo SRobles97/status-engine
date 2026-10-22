@@ -335,6 +335,22 @@ def _schedule_rows(conn, device_id: int) -> list:
         return [tuple(r) for r in cur.fetchall()]
 
 
+_EXCEPTION_COLUMNS = ("shift_type", "date", "kind", "work_hours", "breaks",
+                      "extra_minutes", "extra_position", "reason")
+
+
+def _exception_rows(conn, device_id: int) -> list:
+    """Excepciones por fecha comparables por contenido (sin id, timestamps,
+    operation_id, source ni created_by)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT {', '.join(_EXCEPTION_COLUMNS)} FROM device_schedule_exceptions "
+            "WHERE device_id = %s ORDER BY shift_type, date",
+            (device_id,),
+        )
+        return [tuple(r) for r in cur.fetchall()]
+
+
 def mirror_schedules(conn, source_device_id: int, pilot_device_id: int) -> bool:
     """Deja el horario del piloto idéntico al del origen. True si reescribió.
 
@@ -346,8 +362,20 @@ def mirror_schedules(conn, source_device_id: int, pilot_device_id: int) -> bool:
     la misma transacción es la única forma segura de converger.
     """
     src = _schedule_rows(conn, source_device_id)
-    if src == _schedule_rows(conn, pilot_device_id):
+    schedules_differ = src != _schedule_rows(conn, pilot_device_id)
+    src_exc = _exception_rows(conn, source_device_id)
+    exceptions_differ = src_exc != _exception_rows(conn, pilot_device_id)
+    if not (schedules_differ or exceptions_differ):
         return False
+    if schedules_differ:
+        _mirror_schedule_rows(conn, source_device_id, pilot_device_id, src)
+    if exceptions_differ:
+        _mirror_exceptions(conn, source_device_id, pilot_device_id, src_exc)
+    return True
+
+
+def _mirror_schedule_rows(conn, source_device_id: int, pilot_device_id: int,
+                          src: list) -> None:
     cols = ", ".join(_SCHEDULE_COLUMNS)
     with conn.cursor() as cur:
         cur.execute("DELETE FROM device_schedules WHERE device_id = %s",
@@ -362,7 +390,28 @@ def mirror_schedules(conn, source_device_id: int, pilot_device_id: int) -> bool:
                 f"SELECT %s, {cols}, %s FROM device_schedules WHERE device_id = %s",
                 (pilot_device_id, _MIRROR_SOURCE, source_device_id),
             )
-    return True
+
+
+def _mirror_exceptions(conn, source_device_id: int, pilot_device_id: int,
+                       src_rows: list) -> None:
+    """Reemplaza las excepciones del piloto por las del origen (mismo criterio
+    que el horario: UNIQUE(device_id, shift_type, date) y un diff fila a fila no
+    aporta nada). Conserva `operation_id`; `created_by` queda NULL porque el
+    cambio es automático. Los triggers escriben el schedule_change_log."""
+    cols = ", ".join(_EXCEPTION_COLUMNS)
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM device_schedule_exceptions WHERE device_id = %s",
+                    (pilot_device_id,))
+        if src_rows:
+            # Dentro de la BD por la misma razón que el horario: work_hours y
+            # breaks son jsonb y psycopg2 no readapta el dict.
+            cur.execute(
+                f"INSERT INTO device_schedule_exceptions "
+                f"(device_id, {cols}, operation_id, source) "
+                f"SELECT %s, {cols}, operation_id, %s "
+                f"FROM device_schedule_exceptions WHERE device_id = %s",
+                (pilot_device_id, _MIRROR_SOURCE, source_device_id),
+            )
 
 
 def mirror_threshold(conn, source_device_id: int, pilot_device_id: int) -> bool:
