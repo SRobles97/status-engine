@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+import traceback
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -19,6 +20,8 @@ from engine.runner import read_device_id, run_all
 MAX_RECOMPUTE_DAYS = 35
 # Intentos fallidos de recálculo de una máquina antes de abandonarlo.
 MAX_RECOMPUTE_ATTEMPTS = 3
+# Savepoint por máquina del recálculo (distinto del algo_sp de run_all).
+RECOMPUTE_SAVEPOINT = "recompute_sp"
 
 
 @dataclass
@@ -87,12 +90,13 @@ def _recompute_changed_days(repo, conn, discovered, now, settings, changes,
         pending[rid] = (min(from_date, prev[0]), prev[1]) if prev else (from_date, 0)
 
     results, attempted, failed = [], [], set()
-    for rid, (from_date, _) in sorted(pending.items()):
+
+    def _recompute(rid, from_date):
         tz_name = repo.device_timezone(conn, rid) or settings.default_tz
         today: date = now.astimezone(ZoneInfo(tz_name)).date()
         days = (today - from_date).days
         if days <= 0:  # hoy ya lo rehízo la corrida normal
-            continue
+            return
         if days > MAX_RECOMPUTE_DAYS:
             print(
                 f"[status-engine] ADVERTENCIA: el horario del dispositivo {rid} "
@@ -108,7 +112,7 @@ def _recompute_changed_days(repo, conn, discovered, now, settings, changes,
                       **run_kwargs)
         if any(r.result == "error" for r in res):
             failed.add(rid)
-        results += res
+        results.extend(res)
 
     def _settle(failed_ids):
         # Tras el intento, éxito o no: el cursor avanza y solo lo fallido queda.
@@ -125,13 +129,29 @@ def _recompute_changed_days(repo, conn, discovered, now, settings, changes,
                 retry[rid] = (from_date, attempts)
         changes.retry = retry
 
+    committed = False
     try:
+        for rid, (from_date, _) in sorted(pending.items()):
+            # Cualquier error fuera de run_all (device_timezone, una zona
+            # inválida, insert_run_log) cuenta como fallo de esa máquina; su
+            # savepoint impide que un error de BD envenene a las siguientes.
+            repo.savepoint(conn, RECOMPUTE_SAVEPOINT)
+            try:
+                _recompute(rid, from_date)
+                repo.release_savepoint(conn, RECOMPUTE_SAVEPOINT)
+            except Exception:
+                repo.rollback_to_savepoint(conn, RECOMPUTE_SAVEPOINT)
+                print(f"[status-engine] ERROR: falló el recálculo del dispositivo {rid}:\n"
+                      f"{traceback.format_exc()}", file=sys.stderr, flush=True)
+                if rid not in attempted:
+                    attempted.append(rid)
+                failed.add(rid)
         conn.commit()
-    except Exception:
-        # Sin commit nada de lo recalculado quedó: todo lo intentado se reintenta.
-        _settle(attempted)
-        raise
-    _settle(failed)
+        committed = True
+    finally:
+        # Siempre se llega aquí: el cursor avanza. Sin commit nada de lo
+        # recalculado quedó, así que todo lo intentado se reintenta.
+        _settle(failed if committed else attempted)
     return results
 
 

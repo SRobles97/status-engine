@@ -233,6 +233,35 @@ def test_failed_commit_advances_cursor_and_retries_attempted(monkeypatch):
     assert cursor.retry == {1: (date(2026, 10, 19), 1)}
 
 
+def test_exception_resolving_tz_counts_as_failure_and_cursor_advances(monkeypatch, capsys):
+    """Un error fuera de run_all (device_timezone, una zona inválida) no deja el
+    cursor atascado: esa máquina cuenta como fallida y las demás se recalculan."""
+    a = DiscoveredAlgorithm(_algo("A"), 1)
+    b = DiscoveredAlgorithm(_algo("B"), 2)
+    c = DiscoveredAlgorithm(_algo("C"), 3)
+    repo, calls, settings = _setup(
+        monkeypatch, [a, b, c],
+        (15, {1: date(2026, 10, 19), 2: date(2026, 10, 19), 3: date(2026, 10, 20)}))
+
+    def device_timezone(conn, rid):
+        if rid == 1:
+            raise psycopg2.OperationalError("connection hiccup")
+        return "No/Such_Zone" if rid == 2 else "America/Santiago"
+
+    repo.device_timezone.side_effect = device_timezone
+    cursor = main_mod.ScheduleChangeCursor(last_id=10)
+
+    main_mod.run_iteration(settings, repo=repo, now=NOW, changes=cursor)
+
+    assert calls[1:] == [([c], 2, NOW)]
+    assert cursor.last_id == 15
+    assert cursor.retry == {1: (date(2026, 10, 19), 1), 2: (date(2026, 10, 19), 1)}
+    err = capsys.readouterr().err
+    assert "connection hiccup" in err and "dispositivo 1" in err and "dispositivo 2" in err
+    # El error de BD se revierte a un savepoint propio, no envenena a los demás.
+    assert repo.rollback_to_savepoint.call_count == 2
+
+
 def test_lock_not_acquired_leaves_cursor(monkeypatch):
     a = DiscoveredAlgorithm(_algo("A"), 1)
     repo, calls, settings = _setup(monkeypatch, [a], (15, {1: date(2026, 10, 19)}))
