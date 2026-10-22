@@ -3,10 +3,10 @@ from __future__ import annotations
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from engine import repository as default_repo
@@ -17,6 +17,8 @@ from engine.runner import read_device_id, run_all
 # Tope del recálculo por cambio de horario: un cambio más viejo recalcula solo
 # los últimos 35 días (y lo avisa).
 MAX_RECOMPUTE_DAYS = 35
+# Intentos fallidos de recálculo de una máquina antes de abandonarlo.
+MAX_RECOMPUTE_ATTEMPTS = 3
 
 
 @dataclass
@@ -25,8 +27,11 @@ class ScheduleChangeCursor:
 
     Vive en el proceso (main). `None` = sin inicializar: la primera iteración
     lo fija en MAX(id) sin recalcular historia, igual que un arranque hoy.
+    `retry` guarda las máquinas cuyo recálculo falló: read_id → (from_date
+    mínimo, intentos fallidos). Una máquina rota no frena el cursor.
     """
     last_id: Optional[int] = None
+    retry: Dict[int, Tuple[date, int]] = field(default_factory=dict)
 
 
 def _warn_gap_seconds_mismatch(discovered: list[DiscoveredAlgorithm], settings: Settings) -> None:
@@ -57,8 +62,10 @@ def _recompute_changed_days(repo, conn, discovered, now, settings, changes,
     """Re-corre con ventana ancha las máquinas cuyo horario cambió en el pasado.
 
     Filtra por read_id: un cambio en un origen re-corre también sus pilotos.
-    Devuelve los resultados; avanza `changes` solo tras el commit, y no lo
-    avanza si algún recálculo falló (se reintenta en la próxima iteración).
+    El cursor avanza siempre tras el intento; las máquinas cuyo recálculo
+    falló pasan a `changes.retry` y se reintentan en las próximas iteraciones
+    (fusionadas con cambios nuevos, quedándose con la fecha más temprana)
+    hasta MAX_RECOMPUTE_ATTEMPTS fallos.
     """
     if changes.last_id is None:
         changes.last_id = repo.max_schedule_change_id(conn)
@@ -69,8 +76,18 @@ def _recompute_changed_days(repo, conn, discovered, now, settings, changes,
         if rid is not None and d.device_id is not None:
             by_read.setdefault(rid, []).append(d)
     new_max, from_dates = repo.fetch_schedule_changes(conn, changes.last_id, list(by_read))
-    results = []
-    for rid, from_date in sorted(from_dates.items()):
+
+    # Pendientes = reintentos + cambios nuevos, con la fecha más temprana.
+    pending: dict[int, tuple[date, int]] = {}
+    for rid, (from_date, attempts) in changes.retry.items():
+        if rid in by_read:  # una máquina que ya no está descubierta se olvida
+            pending[rid] = (from_date, attempts)
+    for rid, from_date in from_dates.items():
+        prev = pending.get(rid)
+        pending[rid] = (min(from_date, prev[0]), prev[1]) if prev else (from_date, 0)
+
+    results, attempted, failed = [], [], set()
+    for rid, (from_date, _) in sorted(pending.items()):
         tz_name = repo.device_timezone(conn, rid) or settings.default_tz
         today: date = now.astimezone(ZoneInfo(tz_name)).date()
         days = (today - from_date).days
@@ -86,14 +103,35 @@ def _recompute_changed_days(repo, conn, discovered, now, settings, changes,
             days = MAX_RECOMPUTE_DAYS
         print(f"[status-engine] recalculando {days} días del dispositivo {rid} "
               f"por cambio de horario", flush=True)
-        results += run_all(repo, conn, by_read[rid], now, days, settings.default_tz,
-                           **run_kwargs)
-    conn.commit()
-    if any(r.result == "error" for r in results):
-        print("[status-engine] recálculo por cambio de horario con errores; "
-              "se reintenta en la próxima iteración", flush=True)
-    else:
+        attempted.append(rid)
+        res = run_all(repo, conn, by_read[rid], now, days, settings.default_tz,
+                      **run_kwargs)
+        if any(r.result == "error" for r in res):
+            failed.add(rid)
+        results += res
+
+    def _settle(failed_ids):
+        # Tras el intento, éxito o no: el cursor avanza y solo lo fallido queda.
         changes.last_id = new_max
+        retry = {}
+        for rid in failed_ids:
+            from_date, attempts = pending[rid]
+            attempts += 1
+            if attempts >= MAX_RECOMPUTE_ATTEMPTS:
+                print(f"[status-engine] ERROR: se abandona el recálculo del dispositivo "
+                      f"{rid} desde {from_date} tras {attempts} intentos fallidos",
+                      file=sys.stderr, flush=True)
+            else:
+                retry[rid] = (from_date, attempts)
+        changes.retry = retry
+
+    try:
+        conn.commit()
+    except Exception:
+        # Sin commit nada de lo recalculado quedó: todo lo intentado se reintenta.
+        _settle(attempted)
+        raise
+    _settle(failed)
     return results
 
 

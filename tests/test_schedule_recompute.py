@@ -39,6 +39,8 @@ def _setup(monkeypatch, discovered, changes, *, max_id=10, results=None):
 
     def fake_run_all(repo_, conn, discovered_list, now, window_days, default_tz, **kw):
         calls.append((list(discovered_list), window_days, now))
+        if callable(results):
+            return results(discovered_list, window_days)
         return results or [RunResult(d.device_id, "threshold", 1, 1, "ok")
                            for d in discovered_list]
 
@@ -137,20 +139,86 @@ def test_first_iteration_initialises_cursor_without_recompute(monkeypatch):
     assert cursor.last_id == 42
 
 
-def test_failed_rerun_keeps_cursor_for_retry(monkeypatch):
+def _fail_for(*bad_ids):
+    """Resultados falsos: error en los recálculos (window_days > 0) de `bad_ids`."""
+    def results(discovered_list, window_days):
+        return [RunResult(d.device_id, "threshold", 1, 1,
+                          "error" if window_days and d.device_id in bad_ids else "ok")
+                for d in discovered_list]
+    return results
+
+
+def test_failing_device_does_not_block_others(monkeypatch):
     a = DiscoveredAlgorithm(_algo("A"), 1)
+    b = DiscoveredAlgorithm(_algo("B"), 2)
     repo, calls, settings = _setup(
-        monkeypatch, [a], (15, {1: date(2026, 10, 19)}),
-        results=[RunResult(1, "threshold", 0, 0, "error", "boom")])
+        monkeypatch, [a, b], (15, {1: date(2026, 10, 19), 2: date(2026, 10, 20)}),
+        results=_fail_for(1))
     cursor = main_mod.ScheduleChangeCursor(last_id=10)
 
     main_mod.run_iteration(settings, repo=repo, now=NOW, changes=cursor)
 
-    assert len(calls) == 2
-    assert cursor.last_id == 10
+    assert cursor.last_id == 15
+    assert cursor.retry == {1: (date(2026, 10, 19), 1)}
+
+    # Siguiente iteración sin cambios nuevos: solo se reintenta la que falló.
+    calls.clear()
+    repo.fetch_schedule_changes.return_value = (15, {})
+    main_mod.run_iteration(settings, repo=repo, now=NOW, changes=cursor)
+
+    assert calls[1:] == [([a], 3, NOW)]
+    assert repo.fetch_schedule_changes.call_args.args[1] == 15
+    assert cursor.retry == {1: (date(2026, 10, 19), 2)}
 
 
-def test_failed_commit_keeps_cursor_for_retry(monkeypatch):
+def test_failing_device_dropped_after_three_attempts(monkeypatch, capsys):
+    a = DiscoveredAlgorithm(_algo("A"), 1)
+    repo, calls, settings = _setup(monkeypatch, [a], (15, {1: date(2026, 10, 19)}),
+                                   results=_fail_for(1))
+    cursor = main_mod.ScheduleChangeCursor(last_id=10)
+
+    main_mod.run_iteration(settings, repo=repo, now=NOW, changes=cursor)
+    repo.fetch_schedule_changes.return_value = (15, {})
+    main_mod.run_iteration(settings, repo=repo, now=NOW, changes=cursor)
+    assert cursor.retry == {1: (date(2026, 10, 19), 2)}
+    capsys.readouterr()
+    main_mod.run_iteration(settings, repo=repo, now=NOW, changes=cursor)
+
+    assert cursor.retry == {}
+    err = capsys.readouterr().err
+    assert "ERROR" in err and "dispositivo 1" in err and "2026-10-19" in err
+
+    # Abandonado: una cuarta iteración ya no lo re-corre.
+    calls.clear()
+    main_mod.run_iteration(settings, repo=repo, now=NOW, changes=cursor)
+    assert len(calls) == 1
+
+
+def test_retry_merges_new_change_keeping_earliest_date(monkeypatch):
+    a = DiscoveredAlgorithm(_algo("A"), 1)
+    repo, calls, settings = _setup(monkeypatch, [a], (16, {1: date(2026, 10, 15)}),
+                                   results=_fail_for(1))
+    cursor = main_mod.ScheduleChangeCursor(last_id=15,
+                                           retry={1: (date(2026, 10, 19), 1)})
+
+    main_mod.run_iteration(settings, repo=repo, now=NOW, changes=cursor)
+
+    # Una sola corrida, desde la fecha más temprana de las dos.
+    assert calls[1:] == [([a], 7, NOW)]
+    assert cursor.last_id == 16
+    assert cursor.retry == {1: (date(2026, 10, 15), 2)}
+
+    # Un cambio nuevo más tardío no corre la fecha ya pendiente, y uno exitoso limpia.
+    calls.clear()
+    repo.fetch_schedule_changes.return_value = (17, {1: date(2026, 10, 20)})
+    monkeypatch.setattr(main_mod, "run_all", lambda r, c, dl, n, w, tz, **kw: (
+        calls.append((list(dl), w, n)) or [RunResult(1, "threshold", 1, 1, "ok")]))
+    main_mod.run_iteration(settings, repo=repo, now=NOW, changes=cursor)
+    assert calls[1:] == [([a], 7, NOW)]
+    assert cursor.retry == {} and cursor.last_id == 17
+
+
+def test_failed_commit_advances_cursor_and_retries_attempted(monkeypatch):
     a = DiscoveredAlgorithm(_algo("A"), 1)
     repo, calls, settings = _setup(monkeypatch, [a], (15, {1: date(2026, 10, 19)}))
     conn = repo.connect.return_value
@@ -161,7 +229,8 @@ def test_failed_commit_keeps_cursor_for_retry(monkeypatch):
     with pytest.raises(RuntimeError):
         main_mod.run_iteration(settings, repo=repo, now=NOW, changes=cursor)
 
-    assert cursor.last_id == 10
+    assert cursor.last_id == 15
+    assert cursor.retry == {1: (date(2026, 10, 19), 1)}
 
 
 def test_lock_not_acquired_leaves_cursor(monkeypatch):
