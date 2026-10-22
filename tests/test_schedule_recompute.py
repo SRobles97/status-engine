@@ -262,6 +262,49 @@ def test_exception_resolving_tz_counts_as_failure_and_cursor_advances(monkeypatc
     assert repo.rollback_to_savepoint.call_count == 2
 
 
+def _three(monkeypatch):
+    ds = [DiscoveredAlgorithm(_algo(k), i) for i, k in enumerate("ABC", 1)]
+    return _setup(monkeypatch, ds, (15, {1: date(2026, 10, 19), 2: date(2026, 10, 18),
+                                         3: date(2026, 10, 20)}))
+
+
+def test_aborted_loop_keeps_unprocessed_devices_for_retry(monkeypatch):
+    """Una caída de conexión (device_timezone y luego el rollback al savepoint
+    lanzan) aborta el bucle: el cursor avanza igual, y la máquina en curso y las
+    pendientes quedan en retry. La 1 tampoco se confirmó, así que también."""
+    repo, calls, settings = _three(monkeypatch)
+
+    def device_timezone(conn, rid):
+        if rid == 2:
+            raise psycopg2.OperationalError("server closed the connection")
+        return "America/Santiago"
+
+    repo.device_timezone.side_effect = device_timezone
+    repo.rollback_to_savepoint.side_effect = psycopg2.InterfaceError("connection already closed")
+    cursor = main_mod.ScheduleChangeCursor(last_id=10)
+
+    with pytest.raises(psycopg2.InterfaceError):
+        main_mod.run_iteration(settings, repo=repo, now=NOW, changes=cursor)
+
+    assert cursor.last_id == 15
+    assert cursor.retry == {1: (date(2026, 10, 19), 1), 2: (date(2026, 10, 18), 1),
+                            3: (date(2026, 10, 20), 1)}
+
+
+def test_savepoint_failure_at_first_device_retries_all(monkeypatch):
+    repo, calls, settings = _three(monkeypatch)
+    repo.savepoint.side_effect = psycopg2.InterfaceError("connection already closed")
+    cursor = main_mod.ScheduleChangeCursor(last_id=10)
+
+    with pytest.raises(psycopg2.InterfaceError):
+        main_mod.run_iteration(settings, repo=repo, now=NOW, changes=cursor)
+
+    assert calls[1:] == []
+    assert cursor.last_id == 15
+    assert cursor.retry == {1: (date(2026, 10, 19), 1), 2: (date(2026, 10, 18), 1),
+                            3: (date(2026, 10, 20), 1)}
+
+
 def test_lock_not_acquired_leaves_cursor(monkeypatch):
     a = DiscoveredAlgorithm(_algo("A"), 1)
     repo, calls, settings = _setup(monkeypatch, [a], (15, {1: date(2026, 10, 19)}))

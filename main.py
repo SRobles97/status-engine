@@ -130,6 +130,7 @@ def _recompute_changed_days(repo, conn, discovered, now, settings, changes,
         changes.retry = retry
 
     committed = False
+    noop = set()  # sin nada que recalcular (días <= 0): no hay trabajo que perder
     try:
         for rid, (from_date, _) in sorted(pending.items()):
             # Cualquier error fuera de run_all (device_timezone, una zona
@@ -139,6 +140,8 @@ def _recompute_changed_days(repo, conn, discovered, now, settings, changes,
             try:
                 _recompute(rid, from_date)
                 repo.release_savepoint(conn, RECOMPUTE_SAVEPOINT)
+                if rid not in attempted:
+                    noop.add(rid)
             except Exception:
                 repo.rollback_to_savepoint(conn, RECOMPUTE_SAVEPOINT)
                 print(f"[status-engine] ERROR: falló el recálculo del dispositivo {rid}:\n"
@@ -150,8 +153,10 @@ def _recompute_changed_days(repo, conn, discovered, now, settings, changes,
         committed = True
     finally:
         # Siempre se llega aquí: el cursor avanza. Sin commit nada de lo
-        # recalculado quedó, así que todo lo intentado se reintenta.
-        _settle(failed if committed else attempted)
+        # recalculado quedó, así que se reintenta todo lo pendiente salvo lo que
+        # no tenía nada que hacer — incluidas la máquina en curso y las aún no
+        # procesadas si una excepción (conexión caída) abortó el bucle.
+        _settle(failed if committed else [r for r in sorted(pending) if r not in noop])
     return results
 
 
