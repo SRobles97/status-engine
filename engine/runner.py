@@ -130,6 +130,13 @@ def window_bounds(now: datetime, tz_name: str, window_days: int) -> tuple[dateti
     return start, now
 
 
+def read_device_id(discovered: DiscoveredAlgorithm) -> Optional[int]:
+    """Dispositivo del que se leen mediciones y horario: el origen si es un piloto."""
+    if discovered.algorithm.source_device_key:
+        return discovered.source_device_id
+    return discovered.device_id
+
+
 def run_once(repo, conn, discovered: DiscoveredAlgorithm, now: datetime,
              window_days: int, default_tz: str, on_schedule_only: bool = False,
              emit_intervals: bool = False, gap_seconds: float = 300.0,
@@ -142,7 +149,7 @@ def run_once(repo, conn, discovered: DiscoveredAlgorithm, now: datetime,
     if algo.source_device_key and discovered.source_device_id is None:
         return RunResult(write_id, algo.name, 0, 0, "skipped",
                          f"unresolved source device {algo.source_device_key}")
-    read_id = discovered.source_device_id if algo.source_device_key else write_id
+    read_id = read_device_id(discovered)
 
     # Un piloto es un espejo: el motor lo clasifica con el horario del ORIGEN,
     # pero los reportes leen las horas programadas y el umbral de paro permitido

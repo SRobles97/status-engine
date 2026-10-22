@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import pandas as pd
 import psycopg2
@@ -88,6 +88,39 @@ def has_schedule(conn, device_id: int) -> bool:
             (device_id, device_id),
         )
         return bool(cur.fetchone()[0])
+
+
+def max_schedule_change_id(conn) -> int:
+    """Último id de schedule_change_log (0 si está vacío): punto de partida al arrancar."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT COALESCE(MAX(id), 0) FROM schedule_change_log")
+        return int(cur.fetchone()[0])
+
+
+def fetch_schedule_changes(conn, after_id: int,
+                           device_ids: Sequence[int]) -> Tuple[int, Dict[int, date]]:
+    """Cambios de horario/excepciones con id > after_id.
+
+    Devuelve (nuevo id máximo, device_id → from_date mínimo) solo para
+    `device_ids`. El máximo cubre TODAS las filas nuevas — también las de
+    máquinas que este motor no procesa — para no releerlas en cada iteración.
+    Los triggers ya restaron el día de la cola nocturna en from_date.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT COALESCE(MAX(id), %s) FROM schedule_change_log WHERE id > %s",
+                    (after_id, after_id))
+        new_max = int(cur.fetchone()[0])
+        if new_max == after_id or not device_ids:
+            return new_max, {}
+        # Acotado por new_max: una fila insertada entre las dos consultas
+        # queda para la próxima iteración en vez de perderse.
+        cur.execute(
+            "SELECT device_id, MIN(from_date) FROM schedule_change_log "
+            "WHERE id > %s AND id <= %s AND device_id = ANY(%s) "
+            "GROUP BY device_id",
+            (after_id, new_max, list(device_ids)),
+        )
+        return new_max, {int(r[0]): r[1] for r in cur.fetchall()}
 
 
 def device_timezone(conn, device_id: int) -> Optional[str]:
