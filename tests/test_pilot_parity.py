@@ -152,7 +152,9 @@ def _repo_mock():
     repo.fetch_window.return_value = pd.DataFrame({
         "time": pd.date_range("2026-08-26", periods=2, freq="min", tz="UTC"),
         "phase_a_active_power": [0.0, 5000.0]})
-    repo.fetch_device_schedules.return_value = ([], {})
+    repo.fetch_schedule_ranges.return_value = []
+    repo.fetch_no_work_days.return_value = set()
+    repo.has_schedule.return_value = False
     repo.upsert_measurement_status.return_value = 2
     return repo
 

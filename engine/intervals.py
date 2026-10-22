@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from engine.schedule import build_daily_blocks, resolve_schedules_for_date
+from engine.schedule import union_ranges
 
 
 def remap_idle_to_load(statuses: pd.Series) -> pd.Series:
@@ -99,48 +99,15 @@ def split_runs_at_midnight(runs: List[Run], tz_name: str) -> List[Run]:
     return out
 
 
-def _merge_blocks(blocks):
-    """Return a sorted, non-overlapping union of (start, end) blocks.
+def schedule_blocks_utc(start, end, ranges):
+    """Merged non-overlapping union of the schedule ranges (UTC) overlapping [start, end).
 
-    Blocks whose ranges overlap or touch (next.start <= current.end) are merged
-    into a single block whose end is the maximum of the two ends.
+    `ranges` come from repository.fetch_schedule_ranges. Regular blocks of
+    different shift_types may overlap, so they are unioned again here: without
+    it compute_on_schedule would double-count and slice_off_to_schedule would
+    emit overlapping OFF pieces. Ranges are not clipped; callers clip.
     """
-    if not blocks:
-        return []
-    sorted_blocks = sorted(blocks, key=lambda b: b[0])
-    merged = [sorted_blocks[0]]
-    for bs, be in sorted_blocks[1:]:
-        cur_start, cur_end = merged[-1]
-        if bs <= cur_end:  # overlap or adjacent: extend
-            merged[-1] = (cur_start, max(cur_end, be))
-        else:
-            merged.append((bs, be))
-    return merged
-
-
-def schedule_blocks_utc(start, end, tz_name, schedules, special):
-    """Merged non-overlapping union of work blocks (UTC tz-aware) overlapping [start, end).
-
-    Iterates every local day in [start, end), collects all raw blocks from every
-    active shift_type via resolve_schedules_for_date / build_daily_blocks, then
-    merges overlapping or adjacent blocks so the result is a sorted, non-overlapping
-    list. This prevents double-counting in compute_on_schedule and overlapping OFF
-    pieces in slice_off_to_schedule when multiple shift-types share hours (e.g. an
-    overnight tail plus the next day's early shift, or two shift-types with
-    overlapping workHours).
-    """
-    tz = ZoneInfo(tz_name)
-    start_local_day = start.astimezone(tz).date()
-    end_local_day = end.astimezone(tz).date()
-    blocks = []
-    d = start_local_day
-    while d <= end_local_day:
-        for day_schedules in resolve_schedules_for_date(schedules, d):
-            for bs, be in build_daily_blocks(day_schedules, d, special):
-                blocks.append((bs.replace(tzinfo=tz).astimezone(start.tzinfo),
-                               be.replace(tzinfo=tz).astimezone(start.tzinfo)))
-        d = d + timedelta(days=1)
-    return _merge_blocks(blocks)
+    return [(bs, be) for bs, be in union_ranges(ranges) if be > start and bs < end]
 
 
 def _overlap_seconds(a_start, a_end, b_start, b_end) -> float:
@@ -149,10 +116,10 @@ def _overlap_seconds(a_start, a_end, b_start, b_end) -> float:
     return max(0.0, (hi - lo).total_seconds())
 
 
-def compute_on_schedule(start, end, tz_name, schedules, special, rule):
+def compute_on_schedule(start, end, ranges, rule):
     """Return (on_seconds:int, ratio:float, on_schedule:bool) for [start, end)."""
     total = (end - start).total_seconds()
-    blocks = schedule_blocks_utc(start, end, tz_name, schedules, special)
+    blocks = schedule_blocks_utc(start, end, ranges)
     on = sum(_overlap_seconds(start, end, bs, be) for bs, be in blocks)
     on_i = int(round(on))
     ratio = (on / total) if total > 0 else 0.0
@@ -165,11 +132,11 @@ def compute_on_schedule(start, end, tz_name, schedules, special, rule):
     return on_i, ratio, ok
 
 
-def slice_off_to_schedule(start, end, tz_name, schedules, special):
+def slice_off_to_schedule(start, end, ranges):
     """Clip an OFF interval to the parts inside work blocks. Empty if no schedule."""
-    blocks = schedule_blocks_utc(start, end, tz_name, schedules, special)
+    blocks = schedule_blocks_utc(start, end, ranges)
     pieces = []
-    for bs, be in sorted(blocks):
+    for bs, be in blocks:
         lo = max(start, bs)
         hi = min(end, be)
         if hi > lo:
@@ -204,8 +171,8 @@ def _count_samples(times, start, end) -> int:
     return max(0, hi - lo)
 
 
-def build_intervals(device_id, times, statuses, tz_name, schedules, special,
-                    allowed_minutes, gap_seconds, source, rule):
+def build_intervals(device_id, times, statuses, ranges, allowed_minutes,
+                    gap_seconds, source, rule, tz_name):
     """Turn per-sample labels into LOAD/IDLE/OFF interval rows.
 
     IDLE se comporta como LOAD: se guarda completo y puede quedar abierto.
@@ -222,6 +189,9 @@ def build_intervals(device_id, times, statuses, tz_name, schedules, special,
     gives its open intervals the same `end or now()` treatment. The cap is
     the last sample rather than wall clock: a device that stopped reporting
     must stop accruing worked time.
+
+    `ranges` (repository.fetch_schedule_ranges) es todo el horario; `tz_name`
+    sólo sirve para cortar las corridas a la medianoche local.
     """
     times = list(times)
     runs = collapse_runs(times, list(statuses), gap_seconds)
@@ -234,7 +204,7 @@ def build_intervals(device_id, times, statuses, tz_name, schedules, special,
             on_s, ratio, ok = (0, 0.0, False)
             if probe_end is not None and probe_end > r.start:
                 on_s, ratio, ok = compute_on_schedule(
-                    r.start, probe_end, tz_name, schedules, special, rule)
+                    r.start, probe_end, ranges, rule)
             rows.append(IntervalRow(
                 device_id=device_id, source=source, state=r.state,
                 start_time=r.start, end_time=r.end,
@@ -245,9 +215,9 @@ def build_intervals(device_id, times, statuses, tz_name, schedules, special,
             if r.end is None:
                 continue  # defensive: collapse_runs never leaves OFF open
             for piece_start, piece_end in slice_off_to_schedule(
-                    r.start, r.end, tz_name, schedules, special):
+                    r.start, r.end, ranges):
                 on_s, ratio, ok = compute_on_schedule(
-                    piece_start, piece_end, tz_name, schedules, special, rule)
+                    piece_start, piece_end, ranges, rule)
                 dur_min = (piece_end - piece_start).total_seconds() / 60.0
                 is_allowed = (allowed_minutes is not None
                               and dur_min <= allowed_minutes)

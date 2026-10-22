@@ -89,18 +89,64 @@ def test_try_advisory_lock_returns_bool():
     assert "pg_try_advisory_lock" in sql and params == (9_400_000_000,)
 
 
-def test_fetch_device_schedules_returns_versions_and_merged_special():
+def test_fetch_schedule_ranges_unions_blocks_in_utc():
+    from datetime import date, datetime, timedelta, timezone
+    scl = timezone(timedelta(hours=-3))
+    conn, cur = _conn_with_cursor()
+    # (block_start, block_end) de device_schedule_blocks: dos shift_type que se
+    # superponen y un bloque extra pegado → un solo rango.
+    cur.fetchall.return_value = [
+        (datetime(2026, 10, 5, 8, tzinfo=scl), datetime(2026, 10, 5, 16, tzinfo=scl)),
+        (datetime(2026, 10, 5, 10, tzinfo=scl), datetime(2026, 10, 5, 18, tzinfo=scl)),
+        (datetime(2026, 10, 5, 18, tzinfo=scl), datetime(2026, 10, 5, 19, tzinfo=scl)),
+    ]
+    ranges = repository.fetch_schedule_ranges(conn, 42, date(2026, 10, 4), date(2026, 10, 6))
+    assert ranges == [(datetime(2026, 10, 5, 11, tzinfo=timezone.utc),
+                       datetime(2026, 10, 5, 22, tzinfo=timezone.utc))]
+    assert ranges[0][0].tzinfo == timezone.utc
+    sql, params = cur.execute.call_args.args
+    assert "device_schedule_blocks(%s::bigint[], %s, %s)" in sql
+    assert params == ([42], date(2026, 10, 4), date(2026, 10, 6))
+
+
+def test_fetch_no_work_days_applies_the_rule():
     from datetime import date
     conn, cur = _conn_with_cursor()
+    d1, d2, d3, d4 = (date(2026, 10, d) for d in (4, 5, 6, 7))
     cur.fetchall.side_effect = [
-        [(date(2026, 2, 26), date(2026, 4, 30), "day", {"monday": {}}),
-         (date(2026, 5, 1), None, "day", {"tuesday": {}})],
-        [({"2026-05-01": {"workHours": None}},), ({"2026-05-21": {"workHours": None}},)],
+        # shift_date con al menos un bloque
+        [(d3,)],
+        # (shift_date, source) de device_schedule_days, todos los shift_type
+        [(d1, "none"),                                # domingo común → no se blanquea
+         (d2, "exc_no_work"), (d2, "none"),           # feriado por excepción
+         (d3, "exc_no_work"),                         # night sin trabajo, pero day tiene bloques
+         (d4, "jsonb_recurring")],                    # feriado recurrente heredado
     ]
-    scheds, special = repository.fetch_device_schedules(conn, 42)
-    assert len(scheds) == 2
-    assert scheds[0][2] == "day" and scheds[1][1] is None
-    assert special == {"2026-05-01": {"workHours": None}, "2026-05-21": {"workHours": None}}
+    assert repository.fetch_no_work_days(conn, 42, d1, d4) == {d2, d4}
+    blocks_sql, blocks_params = cur.execute.call_args_list[0].args
+    days_sql, days_params = cur.execute.call_args_list[1].args
+    assert "device_schedule_blocks(%s::bigint[], %s, %s)" in blocks_sql
+    assert "device_schedule_days(%s::bigint[], %s, %s)" in days_sql
+    assert blocks_params == days_params == ([42], d1, d4)
+
+
+def test_fetch_no_work_days_ignores_days_outside_the_range():
+    from datetime import date
+    conn, cur = _conn_with_cursor()
+    cur.fetchall.side_effect = [[], [(date(2026, 10, 3), "exc_no_work")]]
+    assert repository.fetch_no_work_days(
+        conn, 42, date(2026, 10, 4), date(2026, 10, 5)) == set()
+
+
+def test_has_schedule_checks_schedules_and_exceptions():
+    conn, cur = _conn_with_cursor()
+    cur.fetchone.return_value = (True,)
+    assert repository.has_schedule(conn, 42) is True
+    sql, params = cur.execute.call_args.args
+    assert "device_schedules" in sql and "device_schedule_exceptions" in sql
+    assert params == (42, 42)
+    cur.fetchone.return_value = (False,)
+    assert repository.has_schedule(conn, 42) is False
 
 
 def test_fetch_window_includes_extra_columns():

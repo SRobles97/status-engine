@@ -1,4 +1,4 @@
-from datetime import datetime, timezone, time, date
+from datetime import datetime, timezone
 
 from engine import intervals
 
@@ -7,14 +7,10 @@ def _t(minute):
     return datetime(2026, 7, 30, 12, minute, tzinfo=timezone.utc)
 
 
-# Misma forma que `_SCHED` en test_intervals.py: resolve_schedules_for_date
-# espera una 4-tupla (valid_from, valid_to, shift_type, {weekday: cfg}), no un
-# dict. Turno abierto todos los días, así nada se recorta por horario.
-_ALL_DAYS = ["monday", "tuesday", "wednesday", "thursday",
-             "friday", "saturday", "sunday"]
-SCHEDULES = [(date(2026, 1, 1), None, "day",
-              {k: {"workHours": {"start": "00:00", "end": "23:59"}}
-               for k in _ALL_DAYS})]
+# Rangos como los de fetch_schedule_ranges: turno abierto todo el día, así
+# nada se recorta por horario.
+SCHEDULES = [(datetime(2026, 7, 30, 0, 0, tzinfo=timezone.utc),
+              datetime(2026, 7, 31, 0, 0, tzinfo=timezone.utc))]
 
 
 def test_trailing_idle_run_stays_open():
@@ -32,7 +28,7 @@ def test_idle_interval_is_stored_whole_and_scored():
     rows = intervals.build_intervals(
         device_id=1, times=[_t(0), _t(1), _t(2), _t(3)],
         statuses=["IDLE", "IDLE", "LOAD", "LOAD"],
-        tz_name="America/Santiago", schedules=SCHEDULES, special={},
+        tz_name="America/Santiago", ranges=SCHEDULES,
         allowed_minutes=None, gap_seconds=300, source="algo", rule="majority")
     idle = [r for r in rows if r.state == "IDLE"]
     assert len(idle) == 1
@@ -50,7 +46,7 @@ def test_open_trailing_idle_run_is_scored_against_last_sample():
     rows = intervals.build_intervals(
         device_id=1, times=[_t(0), _t(1), _t(2)],
         statuses=["IDLE", "IDLE", "IDLE"],
-        tz_name="America/Santiago", schedules=SCHEDULES, special={},
+        tz_name="America/Santiago", ranges=SCHEDULES,
         allowed_minutes=None, gap_seconds=300, source="algo", rule="majority")
     assert len(rows) == 1
     assert rows[0].state == "IDLE"
@@ -60,12 +56,12 @@ def test_open_trailing_idle_run_is_scored_against_last_sample():
 
 def test_idle_is_not_sliced_to_the_schedule():
     # Outside every work block: OFF would be dropped, IDLE must survive whole
-    # Sin ningún weekday configurado no hay bloques de trabajo en ningún día.
-    empty_schedule = [(date(2026, 1, 1), None, "day", {})]
+    # Sin ningún bloque de trabajo en la ventana.
+    empty_schedule = []
     rows = intervals.build_intervals(
         device_id=1, times=[_t(0), _t(1), _t(2)],
         statuses=["IDLE", "IDLE", "OFF"],
-        tz_name="America/Santiago", schedules=empty_schedule, special={},
+        tz_name="America/Santiago", ranges=empty_schedule,
         allowed_minutes=None, gap_seconds=300, source="algo", rule="majority")
     assert [r.state for r in rows] == ["IDLE"]
     assert rows[0].on_schedule_seconds == 0

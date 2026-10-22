@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from typing import Optional
+from datetime import date, datetime
+from typing import List, Optional, Set, Tuple
 
 import pandas as pd
 import psycopg2
 from psycopg2.extras import execute_values
 
 from engine.algorithms import ALLOWED_POWER_COLUMNS
+from engine.schedule import union_ranges
 
 
 def connect(dsn: str):
@@ -26,28 +28,66 @@ def resolve_device_id(conn, device_key: str) -> Optional[int]:
     return int(row[0]) if row else None
 
 
-def fetch_device_schedules(conn, device_id: int):
-    """Return (schedule_versions, merged_special_days) for a device.
+def fetch_schedule_ranges(conn, device_id: int, d_from: date, d_to: date) -> List[Tuple[datetime, datetime]]:
+    """Horario del dispositivo para shift_date en [d_from, d_to], como rangos UTC.
 
-    schedule_versions: list of (valid_from, valid_to, shift_type, day_schedules).
-    merged_special_days: special_days from all versions merged into one dict.
+    La BD resuelve horario regular, excepciones y horas extras
+    (device_schedule_blocks); un turno que toca la ventana trae todas sus
+    piezas. Bloques de distinto shift_type pueden superponerse, así que se
+    devuelven unidos y ordenados.
     """
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT valid_from, valid_to, COALESCE(shift_type, 'day'), day_schedules "
-            "FROM device_schedules WHERE device_id = %s ORDER BY valid_from, shift_type",
-            (device_id,),
+            "SELECT block_start, block_end "
+            "FROM device_schedule_blocks(%s::bigint[], %s, %s)",
+            ([device_id], d_from, d_to),
         )
-        schedules = [(r[0], r[1], r[2], r[3]) for r in cur.fetchall()]
+        rows = cur.fetchall()
+    return union_ranges((r[0], r[1]) for r in rows)
+
+
+# Fuentes de un (device, shift_type, día) que declaran explícitamente "no se
+# trabaja". Misma regla que workers/jobs/schedule_blocks.py (copia por repo).
+_NO_WORK_SOURCES = frozenset({"exc_no_work", "jsonb_exact", "jsonb_recurring"})
+
+
+def fetch_no_work_days(conn, device_id: int, d_from: date, d_to: date) -> Set[date]:
+    """Días "sin trabajo" en [d_from, d_to]: los facts de esos días se blanquean.
+
+    Un día lo es si ningún bloque tiene ese shift_date y algún shift_type de
+    ese día tiene una fuente explícita de no-trabajo. Un domingo común
+    (weekday/none sin bloques) NO lo es.
+    """
+    with conn.cursor() as cur:
         cur.execute(
-            "SELECT special_days FROM device_schedules WHERE device_id = %s",
-            (device_id,),
+            "SELECT DISTINCT shift_date "
+            "FROM device_schedule_blocks(%s::bigint[], %s, %s)",
+            ([device_id], d_from, d_to),
         )
-        special: dict = {}
-        for (sd,) in cur.fetchall():
-            if isinstance(sd, dict):
-                special.update(sd)
-    return schedules, special
+        with_blocks = {r[0] for r in cur.fetchall()}
+        cur.execute(
+            "SELECT shift_date, source "
+            "FROM device_schedule_days(%s::bigint[], %s, %s)",
+            ([device_id], d_from, d_to),
+        )
+        day_sources = cur.fetchall()
+    return {d for d, source in day_sources
+            if source in _NO_WORK_SOURCES and d not in with_blocks
+            and d_from <= d <= d_to}
+
+
+def has_schedule(conn, device_id: int) -> bool:
+    """True si el dispositivo tiene alguna fila en device_schedules o device_schedule_exceptions.
+
+    Cero bloques en un día NO significa "sin horario" (p. ej. un domingo).
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT EXISTS (SELECT 1 FROM device_schedules WHERE device_id = %s) "
+            "OR EXISTS (SELECT 1 FROM device_schedule_exceptions WHERE device_id = %s)",
+            (device_id, device_id),
+        )
+        return bool(cur.fetchone()[0])
 
 
 def device_timezone(conn, device_id: int) -> Optional[str]:

@@ -42,7 +42,9 @@ def _repo_emitting():
     repo = MagicMock()
     repo.device_timezone.return_value = "UTC"
     repo.fetch_window.return_value = df
-    repo.fetch_device_schedules.return_value = ([], {})
+    repo.fetch_schedule_ranges.return_value = []
+    repo.fetch_no_work_days.return_value = set()
+    repo.has_schedule.return_value = False
     repo.fetch_threshold_minutes.return_value = 15.0
     repo.device_company_id.return_value = 13
     repo.get_or_create_unassigned_classification.return_value = 7
@@ -102,7 +104,9 @@ def _repo_emitting_idle():
     repo = MagicMock()
     repo.device_timezone.return_value = "UTC"
     repo.fetch_window.return_value = df
-    repo.fetch_device_schedules.return_value = ([], {})
+    repo.fetch_schedule_ranges.return_value = []
+    repo.fetch_no_work_days.return_value = set()
+    repo.has_schedule.return_value = False
     repo.fetch_threshold_minutes.return_value = 15.0
     repo.device_company_id.return_value = 14
     repo.get_or_create_unassigned_classification.return_value = 7

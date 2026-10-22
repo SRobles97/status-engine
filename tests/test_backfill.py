@@ -71,7 +71,9 @@ def test_multi_day_window_rebuilds_every_day(tmp_path):
     repo.fetch_threshold_minutes.return_value = None
     repo.device_company_id.return_value = 1
     repo.fetch_algo_classifications_for_day.return_value = {}
-    repo.fetch_device_schedules.return_value = ([], {})
+    repo.fetch_schedule_ranges.return_value = []
+    repo.fetch_no_work_days.return_value = set()
+    repo.has_schedule.return_value = False
     now = datetime(2026, 10, 1, 15, tzinfo=timezone.utc)
     t = pd.date_range(pd.Timestamp("2026-09-28 03:00", tz="UTC"), now, freq="60s", inclusive="left")
     cur = np.where((t.hour % 3) == 0, 20.0, 1.0)
@@ -93,3 +95,23 @@ def test_multi_day_window_rebuilds_every_day(tmp_path):
         if r.end_time is not None:
                 assert r.start_time.astimezone(tz).date() == \
                     (r.end_time - pd.Timedelta(microseconds=1)).astimezone(tz).date()
+
+
+def test_carry_classifications_blanks_no_work_days(monkeypatch):
+    # Los facts de clasificación de un día "sin trabajo" se borran y no se
+    # reescriben; el resto se recalcula normal.
+    from datetime import date
+    d_free, d_work = date(2026, 10, 5), date(2026, 10, 6)
+    conn = MagicMock()
+    cur = conn.cursor.return_value.__enter__.return_value
+    cur.fetchall.return_value = [(42, d_free, "America/Santiago"),
+                                 (42, d_work, "America/Santiago")]
+    repo = MagicMock()
+    repo.fetch_no_work_days.side_effect = (
+        lambda c, device_id, d_from, d_to: {d_free} & {d_from, d_to})
+    repo.get_or_create_unassigned_classification.return_value = 7
+    calls = []
+    monkeypatch.setattr(backfill.reporting_mod, "refresh_classification_facts",
+                        lambda *a, **kw: calls.append((a[2], kw["no_work"])))
+    assert backfill.carry_classifications(conn, [42], repo) == 2
+    assert calls == [(d_free, True), (d_work, False)]
