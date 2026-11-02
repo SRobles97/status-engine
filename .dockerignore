@@ -1,0 +1,18 @@
+# Secretos: docker-compose los inyecta en runtime vía env_file, no van en la imagen
+.env
+
+# Control de versiones y entornos locales
+.git
+.gitignore
+venv/
+.venv/
+**/__pycache__
+**/*.pyc
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+**/.DS_Store
+
+# Artefactos de trabajo / documentación personal
+.superpowers/
+docs-local/

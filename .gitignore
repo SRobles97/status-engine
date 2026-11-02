@@ -5,3 +5,6 @@ __pycache__/
 .env
 venv/
 .DS_Store
+
+# Documentación personal (no versionada)
+docs-local/
