@@ -10,6 +10,9 @@ from engine.algorithms import ThresholdAlgorithm
 # El notebook cuenta muestras (< 60 y < 36); el motor mide tiempo. Este
 # dispositivo reporta cada ~5 s (mediana 2026-10-11..14), así que son
 # 5 y 3 minutos.
+#
+# no_data_as_off (2026-12-18): el tiempo dentro del horario sin muestras
+# (medidor desconectado o sin energía) cuenta como OFF, no como "sin datos".
 ALGORITHM = ThresholdAlgorithm(
     company="Sandvik",
     device_key="Roller",
@@ -17,4 +20,5 @@ ALGORITHM = ThresholdAlgorithm(
     threshold_w=45,
     smoothing_minutes=5,
     min_load_minutes=3,
+    no_data_as_off=True,
 )

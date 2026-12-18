@@ -75,14 +75,16 @@ def apply_classifications(rows, preserved: dict, allowed_id):
 
 def _emit_algo_intervals(repo, conn, write_id, df, statuses_full, tz_name,
                          ranges, no_work_days, gap_seconds, source, rule,
-                         emits_idle=False):
+                         emits_idle=False, no_data_as_off=False,
+                         window_start=None, window_end=None):
     labels = statuses_full if emits_idle else intervals_mod.remap_idle_to_load(statuses_full)
     times = list(df["time"])
     allowed_minutes = repo.fetch_threshold_minutes(conn, write_id)
     rows = intervals_mod.build_intervals(
         device_id=write_id, times=times, statuses=list(labels), ranges=ranges,
         allowed_minutes=allowed_minutes, gap_seconds=gap_seconds,
-        source=source, rule=rule, tz_name=tz_name)
+        source=source, rule=rule, tz_name=tz_name, no_data_as_off=no_data_as_off,
+        window_start=window_start, window_end=window_end)
 
     tz = ZoneInfo(tz_name)
     by_day = OrderedDict()
@@ -92,6 +94,14 @@ def _emit_algo_intervals(repo, conn, write_id, df, statuses_full, tz_name,
     # also refresh days the window covers even if they produced no rows
     for t in times:
         by_day.setdefault(t.astimezone(tz).date(), [])
+    # Con no_data_as_off un día SIN muestras también tiene algo que decir (su
+    # horario entero es OFF), así que se reconstruyen todos los de la ventana.
+    if no_data_as_off and window_start is not None and window_end is not None:
+        d = window_start.astimezone(tz).date()
+        while d <= window_end.astimezone(tz).date():
+            by_day.setdefault(d, [])
+            d += timedelta(days=1)
+        by_day = OrderedDict(sorted(by_day.items()))
 
     # Cierra el intervalo abierto que haya quedado de días anteriores. El
     # barrido por día sólo alcanza filas cuyo start_time cae en ese día, así que
@@ -172,7 +182,11 @@ def run_once(repo, conn, discovered: DiscoveredAlgorithm, now: datetime,
     extra = [c for i, c in enumerate(wanted)
              if c != algo.power_column and c not in wanted[:i]] or None
     df = repo.fetch_window(conn, read_id, algo.power_column, start, end, extra_columns=extra)
-    if df.empty:
+    # Una ventana vacía no tiene nada que clasificar, salvo que el silencio sea
+    # en sí un dato (no_data_as_off): entonces el horario transcurrido es OFF y
+    # hay que escribirlo antes de salir.
+    fill_silence = emit_intervals and algo.no_data_as_off
+    if df.empty and not fill_silence:
         return RunResult(write_id, algo.name, 0, 0, "skipped", "empty window")
 
     # El horario lo resuelve la BD (device_schedule_blocks) y se lee del ORIGEN.
@@ -188,12 +202,17 @@ def run_once(repo, conn, discovered: DiscoveredAlgorithm, now: datetime,
     if emit_intervals:
         no_work_days = repo.fetch_no_work_days(conn, read_id, d_from, d_to)
         try:
-            statuses_full = _classify(algo, df)
+            statuses_full = _classify(algo, df) if not df.empty else df["time"].iloc[0:0]
             _emit_algo_intervals(repo, conn, write_id, df, statuses_full, tz_name,
                                  ranges, no_work_days, gap_seconds, interval_source,
-                                 on_schedule_rule, emits_idle=algo.emits_idle)
+                                 on_schedule_rule, emits_idle=algo.emits_idle,
+                                 no_data_as_off=algo.no_data_as_off,
+                                 window_start=start, window_end=end)
         except DegenerateWindowError as e:
             return RunResult(write_id, algo.name, len(df), 0, "skipped", str(e))
+
+    if df.empty:
+        return RunResult(write_id, algo.name, 0, 0, "skipped", "empty window")
 
     # Restrict to the device's work hours, matching the production worker's coverage.
     # A device with no configured schedule is classified in full (no filtering).

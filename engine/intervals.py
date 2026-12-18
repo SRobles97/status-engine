@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta
 from typing import List, Optional, Sequence
 from zoneinfo import ZoneInfo
@@ -53,6 +53,56 @@ def collapse_runs(
     last_end = None if run_state in ("LOAD", "IDLE") else times[n - 1]
     runs.append(Run(run_state, run_start, last_end))
     return runs
+
+
+def fill_no_data_as_off(runs: List[Run], times: Sequence[datetime],
+                        window_start: Optional[datetime], window_end: Optional[datetime],
+                        gap_seconds: float) -> List[Run]:
+    """Turn the time without samples into OFF runs (opt-in: `no_data_as_off`).
+
+    Three kinds of silence, all measured against `gap_seconds` (the same cut
+    collapse_runs uses, so a normal sampling cadence never counts as silence):
+
+    - leading: from `window_start` to the first sample;
+    - inner: the holes collapse_runs leaves when it breaks a run at a gap;
+    - trailing: from the last sample to `window_end` (now). A trailing LOAD/IDLE
+      left open is closed at the last sample first — the device stopped
+      reporting, so it stops accruing worked time there.
+
+    Adjacent OFF runs are merged, so a measured stop that runs into a silence is
+    ONE stop for whoever classifies it. With no samples at all the whole window
+    is OFF. Schedule clipping is not done here: build_intervals slices every OFF
+    to the work blocks afterwards, so silence outside the schedule vanishes.
+    """
+    if not times:
+        if window_start is not None and window_end is not None and window_end > window_start:
+            return [Run("OFF", window_start, window_end)]
+        return []
+    out: List[Run] = []
+    if window_start is not None and (times[0] - window_start).total_seconds() > gap_seconds:
+        out.append(Run("OFF", window_start, times[0]))
+    for r in runs:
+        if out and out[-1].end is not None and out[-1].end < r.start:
+            out.append(Run("OFF", out[-1].end, r.start))
+        out.append(replace(r))
+    last = times[-1]
+    if window_end is not None and (window_end - last).total_seconds() > gap_seconds:
+        if out[-1].end is None:
+            out[-1].end = last
+        out.append(Run("OFF", last, window_end))
+    merged: List[Run] = []
+    for r in out:
+        # Una muestra suelta entre dos silencios deja una corrida de largo cero
+        # (empieza y termina en esa muestra): no aporta tiempo y partiría en dos
+        # lo que es un solo paro.
+        if r.end is not None and r.end <= r.start:
+            continue
+        if (merged and r.state == "OFF" and merged[-1].state == "OFF"
+                and merged[-1].end == r.start):
+            merged[-1].end = r.end
+        else:
+            merged.append(r)
+    return merged
 
 
 def _local_midnights_between(start: datetime, end: datetime, tz) -> List[datetime]:
@@ -172,7 +222,8 @@ def _count_samples(times, start, end) -> int:
 
 
 def build_intervals(device_id, times, statuses, ranges, allowed_minutes,
-                    gap_seconds, source, rule, tz_name):
+                    gap_seconds, source, rule, tz_name, no_data_as_off=False,
+                    window_start=None, window_end=None):
     """Turn per-sample labels into LOAD/IDLE/OFF interval rows.
 
     IDLE se comporta como LOAD: se guarda completo y puede quedar abierto.
@@ -192,9 +243,14 @@ def build_intervals(device_id, times, statuses, ranges, allowed_minutes,
 
     `ranges` (repository.fetch_schedule_ranges) es todo el horario; `tz_name`
     sólo sirve para cortar las corridas a la medianoche local.
+
+    `no_data_as_off` (con `window_start`/`window_end`, la ventana de la corrida)
+    convierte el tiempo sin muestras en OFF: ver fill_no_data_as_off.
     """
     times = list(times)
     runs = collapse_runs(times, list(statuses), gap_seconds)
+    if no_data_as_off:
+        runs = fill_no_data_as_off(runs, times, window_start, window_end, gap_seconds)
     runs = split_runs_at_midnight(runs, tz_name)
     last_sample = times[-1] if times else None
     rows: List[IntervalRow] = []

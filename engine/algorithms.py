@@ -53,6 +53,11 @@ class StatusAlgorithm(ABC):
     # en vez de colapsarse a LOAD. Opt-in por algoritmo: los dispositivos ya
     # desplegados (todos ThresholdAlgorithm) conservan el colapso histórico.
     emits_idle: bool = False
+    # Cuando es True, el tiempo DENTRO DEL HORARIO sin muestras (medidor
+    # desconectado o apagado junto con la máquina) se guarda como OFF en vez de
+    # quedar sin intervalo ("sin datos"). Opt-in por algoritmo; ver
+    # intervals.fill_no_data_as_off.
+    no_data_as_off: bool = False
 
     def __post_init__(self):
         if self.power_column not in ALLOWED_POWER_COLUMNS:
